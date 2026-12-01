@@ -23,6 +23,13 @@ from sglang.srt.layers.logits_processor import (
 from sglang.srt.layers.logprob_processor import (
     OutputLogprobProcessor,
 )
+from sglang.srt.layers.sampling_deterministic import (
+    covers_some_row,
+    sample_from_logits,
+    torch_chain_rows,
+    use_flashinfer_bi_sampler,
+    warmup_flashinfer_bi_sampler,
+)
 from sglang.srt.runtime_context import get_exec, get_parallel, get_server_args
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
@@ -136,9 +143,23 @@ class Sampler(nn.Module):
         # In RL on-policy mode, we use log_softmax to compute logprobs to match the trainer.
         self.use_log_softmax_logprob = self.rl_on_policy_target is not None
         self.use_ascend_backend = get_exec().kernel.sampling_backend == "ascend"
+        # The standard path's draw under the mode, where the device has them;
+        # the RL on-policy path keeps its own sampler.
+        self.use_flashinfer_bi_sampler = (
+            self.enable_deterministic
+            and self.rl_on_policy_target is None
+            and envs.SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS.get()
+        )
         self.sampling_mask_max_tokens = get_exec().features.sampling_mask_max_tokens
 
         self.output_logprob_processor = OutputLogprobProcessor()
+
+    def warmup(self, *, vocab_size: int, device: str) -> None:
+        """Compile the sampling kernels that are built at first use."""
+        if self.use_flashinfer_bi_sampler:
+            warmup_flashinfer_bi_sampler(
+                vocab_size=vocab_size, device=torch.device(device)
+            )
 
     def forward(
         self,
@@ -260,6 +281,8 @@ class Sampler(nn.Module):
                     logprobs = logprobs_via_logsoftmax_kernel
             else:
                 # Standard path: do softmax and sample from probs.
+                bi_token_ids = chain_rows = None
+                run_torch_chain = True
                 if self.enable_deterministic:
                     logits.div_(sampling_info.temperatures)
                     # Deterministic inference must derive the returned logprobs
@@ -276,18 +299,41 @@ class Sampler(nn.Module):
                         logprobs_via_logsoftmax_kernel = (
                             torch.nn.functional.log_softmax(logits, dim=-1)
                         )
-                    logits[:] = torch.softmax(logits, dim=-1)
+                    if (
+                        self.use_flashinfer_bi_sampler
+                        and use_flashinfer_bi_sampler(logits.device)
+                        and covers_some_row(sampling_info)
+                    ):
+                        # Drawn from the logits, before the softmax overwrites them.
+                        bi_token_ids = sample_from_logits(
+                            logits, sampling_info, positions
+                        )
+                        chain_rows = torch_chain_rows(sampling_info)
+                        run_torch_chain = chain_rows is not None
+                    if run_torch_chain:
+                        logits[:] = torch.softmax(logits, dim=-1)
                 else:
                     # Temperature fused; the probs overwrite the logits in place.
                     sampler_softmax(logits, sampling_info.temperatures, out=logits)
                 probs = logits
 
-                batch_next_token_ids, sampling_mask_capture = self._sample_from_probs(
-                    probs,
-                    sampling_info,
-                    positions,
-                    simple_sampling_case,
-                )
+                if run_torch_chain:
+                    batch_next_token_ids, sampling_mask_capture = (
+                        self._sample_from_probs(
+                            probs,
+                            sampling_info,
+                            positions,
+                            simple_sampling_case,
+                        )
+                    )
+                    if bi_token_ids is not None:
+                        # Each row keeps the token of its own sampler, whatever
+                        # else is in the batch.
+                        batch_next_token_ids = torch.where(
+                            chain_rows, batch_next_token_ids, bi_token_ids
+                        )
+                else:
+                    batch_next_token_ids = bi_token_ids
                 if (
                     return_logprob
                     and not SGLANG_RETURN_ORIGINAL_LOGPROB

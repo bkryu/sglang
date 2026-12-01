@@ -825,6 +825,7 @@ class ModelRunner:
         self.maybe_init_elastic_ep()
         self.init_token_oracle()
         self.sampler = create_sampler()
+        self.sampler.warmup(vocab_size=self.model_config.vocab_size, device=self.device)
         self.load_model()
         if self.model_config.is_layer_types_hybrid_swa:
             check_layer_types_hybrid_swa_split(
