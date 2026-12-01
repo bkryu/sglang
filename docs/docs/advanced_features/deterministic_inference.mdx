@@ -197,6 +197,10 @@ This approach ensures that:
 - Results are reproducible for debugging and evaluation
 
 
+## FlashInfer Batch-Invariant Sampling Kernels (opt-in)
+
+Under deterministic inference the log-probabilities SGLang returns come from a fixed-order log-softmax kernel, and a trainer that installs SGLang's batch-invariant operators (`sglang.srt.batch_invariant_ops`) reproduces their bits. `SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_SAMPLING=1` runs the mode's softmax, log-softmax and token log-probabilities on FlashInfer's batch-invariant kernels instead (`flashinfer.sampling.softmax`, `log_softmax` and `log_probs` with `batch_invariant=True`; FlashInfer 0.7.6 or later on SM100 / SM103 / SM107 GPUs, and startup fails elsewhere rather than falling back). It is off by default because FlashInfer reduces a row in a different fixed order, so returned log-probabilities change in their last bits: a trainer matches by setting the same variable in its process, or by calling `flashinfer.sampling.log_softmax(..., batch_invariant=True)`. With the variable set, a prompt token's log-probability and a decode step's log-probability are the same kernel family's value for the same logits, and the sampling kernels for the model's vocabulary are compiled at startup.
+
 ## Verification
 
 Run deterministic tests to verify consistent outputs:

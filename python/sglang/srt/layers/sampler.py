@@ -12,6 +12,7 @@ from sglang.kernels.ops.sampling import softmax as sampler_softmax
 from sglang.kernels.ops.sampling.murmur_hash import murmur_hash32
 from sglang.srt.arg_groups.choices import BUILT_IN_SAMPLING_BACKENDS
 from sglang.srt.environ import envs
+from sglang.srt.layers import sampling_flashinfer_bi
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
@@ -136,9 +137,22 @@ class Sampler(nn.Module):
         # In RL on-policy mode, we use log_softmax to compute logprobs to match the trainer.
         self.use_log_softmax_logprob = self.rl_on_policy_target is not None
         self.use_ascend_backend = get_exec().kernel.sampling_backend == "ascend"
+        self.use_flashinfer_bi_sampling = (
+            self.enable_deterministic
+            and envs.SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_SAMPLING.get()
+        )
         self.sampling_mask_max_tokens = get_exec().features.sampling_mask_max_tokens
 
         self.output_logprob_processor = OutputLogprobProcessor()
+
+    def warmup(self, *, vocab_size: int, device: str) -> None:
+        """Compile the sampling kernels that are built at first use."""
+        if self.use_flashinfer_bi_sampling:
+            sampling_flashinfer_bi.warmup(
+                vocab_size=vocab_size,
+                device=torch.device(device),
+                half_dtype_rows=self.rl_on_policy_target is not None,
+            )
 
     def forward(
         self,
@@ -194,6 +208,7 @@ class Sampler(nn.Module):
             sampling_info.sampling_support_logprobs_capture_indices
         )
         sampling_mask_capture = None
+        logprob_result = None
 
         if sampling_info.facts.all_greedy:
             _trace_e2e_sampler("greedy_enter")
@@ -208,9 +223,22 @@ class Sampler(nn.Module):
                 "greedy_returned", output_shape=tuple(batch_next_token_ids.shape)
             )
             if return_logprob:
-                original_logprobs = logprobs = torch.nn.functional.log_softmax(
-                    logits, dim=-1
-                )
+                if (
+                    self.use_flashinfer_bi_sampling
+                    and target_logprobs is None
+                    and not any(x > 0 for x in top_logprobs_nums)
+                    and not any(x is not None for x in token_ids_logprobs)
+                ):
+                    # Only the chosen tokens' values are returned: no row.
+                    logprob_result = (
+                        self.output_logprob_processor.compute_token_logprobs(
+                            logits=logits, token_ids=batch_next_token_ids
+                        )
+                    )
+                else:
+                    original_logprobs = logprobs = torch.nn.functional.log_softmax(
+                        logits, dim=-1
+                    )
         else:
             simple_sampling_case = not sampling_info.facts.truncates
 
@@ -276,7 +304,10 @@ class Sampler(nn.Module):
                         logprobs_via_logsoftmax_kernel = (
                             torch.nn.functional.log_softmax(logits, dim=-1)
                         )
-                    logits[:] = torch.softmax(logits, dim=-1)
+                    if self.use_flashinfer_bi_sampling:
+                        sampling_flashinfer_bi.softmax_(logits)
+                    else:
+                        logits[:] = torch.softmax(logits, dim=-1)
                 else:
                     # Temperature fused; the probs overwrite the logits in place.
                     sampler_softmax(logits, sampling_info.temperatures, out=logits)
@@ -301,16 +332,17 @@ class Sampler(nn.Module):
                 del probs
 
         if return_logprob:
-            if target_logprobs is not None:
-                logprobs = target_logprobs
-            elif SGLANG_RETURN_ORIGINAL_LOGPROB:
-                logprobs = original_logprobs
-            logprob_result = self.output_logprob_processor.compute_logprobs(
-                logprobs,
-                top_logprobs_nums,
-                token_ids_logprobs,
-                batch_next_token_ids,
-            )
+            if logprob_result is None:
+                if target_logprobs is not None:
+                    logprobs = target_logprobs
+                elif SGLANG_RETURN_ORIGINAL_LOGPROB:
+                    logprobs = original_logprobs
+                logprob_result = self.output_logprob_processor.compute_logprobs(
+                    logprobs,
+                    top_logprobs_nums,
+                    token_ids_logprobs,
+                    batch_next_token_ids,
+                )
             logprob_result.write_output_to(logits_output)
 
         _trace_e2e_sampler("token_sync_enter")

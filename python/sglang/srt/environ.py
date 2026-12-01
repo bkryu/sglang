@@ -1837,6 +1837,9 @@ class Envs:
     # same way whatever else shares its batch. Raise it to buy back bandwidth
     # on links that can drive more channels.
     SGLANG_DETERMINISTIC_NCCL_NCHANNELS = EnvInt(8)
+    # Run the deterministic mode's softmax, log-softmax and token log-probs on
+    # FlashInfer's batch-invariant kernels; the returned log-prob bits change.
+    SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_SAMPLING = EnvBool(False)
     SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2 = EnvBool(True)
     # ROCm CustomAllReduceV2 workspace sharing: auto, fabric or posix_fd
     SGLANG_HIP_VMM_HANDLE_TYPE = EnvStr("auto")

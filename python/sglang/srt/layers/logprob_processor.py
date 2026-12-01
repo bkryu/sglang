@@ -15,6 +15,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     is_symmetric_memory_enabled,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers import sampling_flashinfer_bi
 from sglang.srt.managers.req_types import TokenIdRows
 from sglang.srt.model_executor.runner_utils.pool import (
     borrow_graph_pool,
@@ -581,6 +582,10 @@ class InputLogprobProcessor:
             envs.SGLANG_ENABLE_FAST_INPUT_LOGPROBS.get()
             and not _deterministic_inference_enabled()
         )
+        self.use_flashinfer_bi_sampling = (
+            _deterministic_inference_enabled()
+            and envs.SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_SAMPLING.get()
+        )
 
     def forward(
         self,
@@ -893,6 +898,10 @@ class InputLogprobProcessor:
                 )
 
                 chunk_precomputed_topk = None
+                chunk_token_logprobs = None
+                chunk_token_ids = logits_metadata.extend_input_logprob_token_ids_gpu[
+                    lp_lo:lp_hi
+                ]
                 if self.enable_fast_input_logprobs:
                     # Every consumer below needs only small gathers / top-k plus a
                     # per-row normalizer, so keep the raw logits and skip the
@@ -914,6 +923,15 @@ class InputLogprobProcessor:
                         chunk_log_normalizer = compute_row_log_normalizer(
                             chunk_logprobs
                         )
+                elif self.use_flashinfer_bi_sampling and not (
+                    logits_metadata.extend_return_top_logprob
+                    or logits_metadata.extend_token_ids_logprob
+                ):
+                    # Only the prompt tokens' values are read below: no row.
+                    chunk_log_normalizer = None
+                    chunk_token_logprobs = sampling_flashinfer_bi.token_logprobs(
+                        logits=chunk_logprobs, token_ids=chunk_token_ids
+                    )
                 else:
                     # Free the raw logits before the out-of-place log_softmax:
                     # keeping all three alive is a 3x peak, which OOMs when the
@@ -973,10 +991,13 @@ class InputLogprobProcessor:
                     )
 
                 # Get the logprob of the requested token ids
-                chunk_token_logprobs = chunk_logprobs[
-                    torch.arange(chunk_logprobs.shape[0], device=chunk_logprobs.device),
-                    logits_metadata.extend_input_logprob_token_ids_gpu[lp_lo:lp_hi],
-                ]
+                if chunk_token_logprobs is None:
+                    chunk_token_logprobs = chunk_logprobs[
+                        torch.arange(
+                            chunk_logprobs.shape[0], device=chunk_logprobs.device
+                        ),
+                        chunk_token_ids,
+                    ]
                 if chunk_log_normalizer is not None:
                     row_max, row_log_sum = chunk_log_normalizer
                     chunk_token_logprobs = (
@@ -1066,6 +1087,20 @@ class OutputLogprobProcessor:
             torch.arange(len(batch_next_token_ids), device=batch_next_token_ids.device),
             batch_next_token_ids,
         ]
+        return result
+
+    def compute_token_logprobs(
+        self, *, logits: torch.Tensor, token_ids: torch.Tensor
+    ) -> LogprobResult:
+        """`compute_logprobs` for a batch that reads the chosen tokens' values
+        alone, from the logits: the same bits as the log-softmax row at those ids."""
+        token_logprobs = sampling_flashinfer_bi.token_logprobs(
+            logits=logits, token_ids=token_ids
+        )
+        # clamp to avoid -inf values
+        token_logprobs.clamp_(min=torch.finfo(token_logprobs.dtype).min)
+        result = LogprobResult()
+        result.token_logprobs = token_logprobs
         return result
 
     def compute_logprobs_only(

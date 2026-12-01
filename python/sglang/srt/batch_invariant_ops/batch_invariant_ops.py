@@ -10,6 +10,7 @@ import triton
 import triton.language as tl
 
 from sglang.srt.environ import envs
+from sglang.srt.layers import sampling_flashinfer_bi
 from sglang.srt.layers.deep_gemm_wrapper.configurer import ENABLE_JIT_DEEPGEMM
 from sglang.srt.utils import is_gfx95_supported, is_npu
 from sglang.srt.utils.common import calc_diff
@@ -841,6 +842,12 @@ def addmm_batch_invariant(bias, a, b):
 
 
 def _log_softmax_batch_invariant(input, dim, _half_to_float):
+    if (
+        (dim == -1 or dim == input.ndim - 1)
+        and input.dtype in sampling_flashinfer_bi.ROW_DTYPES
+        and sampling_flashinfer_bi.use_flashinfer_bi_sampling(input.device)
+    ):
+        return sampling_flashinfer_bi.log_softmax(input, half_to_float=_half_to_float)
     assert not _half_to_float, "not implemented"
     return log_softmax(input, dim=dim)
 

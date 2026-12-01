@@ -1,11 +1,19 @@
 # Adapted from https://github.com/thinking-machines-lab/batch_invariant_ops/blob/main/test_batch_invariance.py
 import math
 import unittest
+from types import SimpleNamespace
 
 import torch
 
 from sglang.srt.batch_invariant_ops import batch_invariant_ops
 from sglang.srt.batch_invariant_ops.batch_invariant_ops import set_batch_invariant_mode
+from sglang.srt.environ import envs
+from sglang.srt.layers import sampling_flashinfer_bi
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.layers.logprob_processor import InputLogprobProcessor
+from sglang.srt.layers.sampler import Sampler
+from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -13,6 +21,8 @@ from sglang.test.test_utils import CustomTestCase
 # MI35x (gfx950/CDNA4) may have different limits - testing on MI35x only
 register_cuda_ci(est_time=20, stage="nightly", runner_config="1-gpu-large")
 register_amd_ci(est_time=10, suite="nightly-test-1-gpu-amd-mi35x", nightly=True)
+# FlashInfer's batch-invariant kernels run on SM100-family parts only.
+register_cuda_ci(est_time=120, stage="nightly", runner_config="4-gpu-b200")
 
 device_type = getattr(torch.accelerator.current_accelerator(), "type", "cpu")
 torch.set_default_device(device_type)
@@ -273,6 +283,277 @@ class TestBatchInvariantOps(CustomTestCase):
                                 iters=5, B=B, M=M, K=K, N=N, dtype=dtype
                             )
                             self._assert_batch_invariant_results(difflist, dtype, name)
+
+
+class TestFlashInferBiSampling(CustomTestCase):
+    """SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_SAMPLING: the deterministic
+    mode's softmax, log-softmax and token log-probabilities on FlashInfer's
+    batch-invariant kernels. FlashInfer is imported after the skip."""
+
+    def _device(self) -> torch.device:
+        device = torch.device(device_type, torch.accelerator.current_device_index())
+        if not sampling_flashinfer_bi._flashinfer_bi_sampling_available(device):
+            self.skipTest(
+                "FlashInfer's batch-invariant sampling kernels are unavailable"
+            )
+        return device
+
+    def _deterministic_mode(self, *, switch: bool) -> None:
+        self.enterContext(
+            get_context().override_server_args(enable_deterministic_inference=True)
+        )
+        self.enterContext(
+            get_parallel().override(tp_group=SimpleNamespace(device_group=None))
+        )
+        self.enterContext(set_batch_invariant_mode(True))
+        self.enterContext(
+            envs.SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_SAMPLING.override(switch)
+        )
+
+    @staticmethod
+    def _logits(rows: int, vocab_size: int) -> torch.Tensor:
+        generator = torch.Generator(device=device_type).manual_seed(0)
+        return 4 * torch.randn(rows, vocab_size, generator=generator)
+
+    @staticmethod
+    def _decode(sampler, logits, *, greedy: bool, top_logprobs_num: int = 0):
+        """One sampler step with return_logprob: (token ids, the output)."""
+        rows = logits.shape[0]
+        output = LogitsProcessorOutput(next_token_logits=logits.clone())
+        sampling_info = SamplingBatchInfo(
+            vocab_size=logits.shape[1],
+            device=device_type,
+            temperatures=torch.full((rows, 1), 1.0 if greedy else 0.7),
+            sampling_seeds=None if greedy else torch.arange(rows),
+            facts=SamplingFacts(
+                all_greedy=greedy, any_greedy=greedy, seeded=not greedy
+            ),
+        )
+        token_ids = sampler.forward(
+            logits_output=output,
+            sampling_info=sampling_info,
+            return_logprob=True,
+            top_logprobs_nums=[top_logprobs_num] * rows,
+            token_ids_logprobs=[None] * rows,
+            positions=torch.zeros(rows, dtype=torch.int64),
+        )
+        return token_ids, output
+
+    @staticmethod
+    def _prompt_logprobs(logits, token_ids, *, top_logprobs_num: int, chunk_size: int):
+        """Input log-probs of ``token_ids`` (one sequence, every row) from a real
+        InputLogprobProcessor whose lm_head output is ``logits``."""
+        rows = logits.shape[0]
+        processor = InputLogprobProcessor(vocab_size=logits.shape[1])
+        processor.enable_logprobs_chunk = True
+        processor.logprobs_chunk_size = chunk_size
+        metadata = SimpleNamespace(
+            sample_indices_cpu=[rows - 1],
+            input_logprob_indices_cpu=list(range(rows)),
+            extend_return_top_logprob=top_logprobs_num > 0,
+            extend_token_ids_logprob=False,
+            top_logprobs_nums=[top_logprobs_num],
+            input_candidate_selectors=None,
+            extend_logprob_pruned_lens_cpu=[rows],
+            extend_input_logprob_token_ids_gpu=token_ids,
+            token_ids_logprobs=[None],
+        )
+        result, _ = processor.forward(
+            pruned_states=logits,
+            sample_indices=torch.tensor([rows - 1]),
+            input_logprob_indices=torch.arange(rows),
+            token_to_seq_idx=[0] * rows,
+            lm_head=None,
+            get_logits_fn=lambda states, lm_head, logits_metadata, **kwargs: states,
+            logits_metadata=metadata,
+        )
+        return result.token_logprobs
+
+    def test_flashinfer_bi_sampling_overrides_bitwise(self):
+        """With the switch on, torch.log_softmax under the mode is FlashInfer's
+        batch-invariant row with aten's output dtypes, a row alone equals the
+        row in a batch, and autograd keeps the stock backward."""
+        self._device()
+        from flashinfer.sampling import log_softmax
+
+        self._deterministic_mode(switch=True)
+        for vocab_size in (49155, 32768):
+            for dtype in (torch.float32, torch.bfloat16):
+                with self.subTest(vocab_size=vocab_size, dtype=dtype):
+                    logits = self._logits(257, vocab_size).to(dtype)
+                    row = torch.log_softmax(logits, dim=-1)
+                    fp32_row = log_softmax(logits, batch_invariant=True)
+                    self.assertEqual(row.dtype, dtype)
+                    # A 16-bit row is the float32 row rounded once.
+                    self.assertTrue(torch.equal(row, fp32_row.to(dtype)))
+                    self.assertTrue(
+                        torch.equal(
+                            torch.log_softmax(logits, dim=-1, dtype=torch.float32),
+                            fp32_row,
+                        )
+                    )
+                    self.assertTrue(
+                        torch.equal(torch.log_softmax(logits[:1], dim=-1), row[:1])
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            torch.log_softmax(logits.view(1, 257, -1), dim=-1)[0], row
+                        )
+                    )
+        logits = self._logits(3, 32768).requires_grad_()
+        row = torch.log_softmax(logits, dim=-1)
+        grad_output = torch.randn_like(row)
+        row.backward(grad_output)
+        expected = torch._log_softmax_backward_data(
+            grad_output, row.detach(), -1, logits.dtype
+        )
+        self.assertTrue(torch.equal(logits.grad, expected))
+
+    def test_flashinfer_bi_sampling_logprobs_one_kernel_family(self):
+        """With the switch on, every returned log-prob is the log-softmax row at
+        its id, bit for bit: prompt tokens with and without the row (chunked or
+        not), and a decode step's token with and without top log-probs."""
+        self._device()
+        self._deterministic_mode(switch=True)
+        for vocab_size in (49155, 32768):
+            with self.subTest(vocab_size=vocab_size):
+                logits = self._logits(67, vocab_size)
+                logits[3, 5:] = float("-inf")
+                token_ids = logits.argmax(dim=-1)
+                token_ids[3] = 7
+                row_values = torch.log_softmax(logits, dim=-1).gather(
+                    1, token_ids[:, None]
+                )[:, 0]
+                for top_logprobs_num in (0, 2):
+                    for chunk_size in (16, 2048):
+                        prompt = self._prompt_logprobs(
+                            logits,
+                            token_ids,
+                            top_logprobs_num=top_logprobs_num,
+                            chunk_size=chunk_size,
+                        )
+                        self.assertTrue(torch.equal(prompt, row_values))
+                    sampler = Sampler()
+                    decode_ids, output = self._decode(
+                        sampler, logits, greedy=True, top_logprobs_num=top_logprobs_num
+                    )
+                    greedy_values = torch.log_softmax(logits, dim=-1).gather(
+                        1, decode_ids.long()[:, None]
+                    )[:, 0]
+                    self.assertTrue(
+                        torch.equal(
+                            output.next_token_logprobs,
+                            greedy_values.clamp(min=torch.finfo(torch.float32).min),
+                        )
+                    )
+                sampled_ids, output = self._decode(sampler, logits, greedy=False)
+                scaled = logits / torch.full((67, 1), 0.7)
+                sampled_values = torch.log_softmax(scaled, dim=-1).gather(
+                    1, sampled_ids.long()[:, None]
+                )[:, 0]
+                self.assertTrue(
+                    torch.equal(
+                        output.next_token_logprobs,
+                        sampled_values.clamp(min=torch.finfo(torch.float32).min),
+                    )
+                )
+
+    def test_flashinfer_bi_sampling_softmax_batch_invariant(self):
+        """With the switch on, the probabilities the deterministic sampler draws
+        from are FlashInfer's batch-invariant softmax: a row alone has the bits it
+        has in a batch, also when the vocabulary size is not a multiple of 4."""
+        self._device()
+        from flashinfer.sampling import softmax
+
+        self._deterministic_mode(switch=True)
+        sampler = Sampler()
+        logits = self._logits(65, 49155)
+        scaled = logits / torch.full((65, 1), 0.7)
+        # The standard path leaves the probabilities in the logits tensor.
+        probs = self._decode(sampler, logits, greedy=False)[1].next_token_logits
+        self.assertTrue(torch.equal(probs, softmax(scaled, batch_invariant=True)))
+        for row in (0, 1, 2, 3, 64):
+            lone = self._decode(sampler, logits[row : row + 1], greedy=False)[1]
+            self.assertTrue(torch.equal(lone.next_token_logits[0], probs[row]))
+        with self.subTest(case="a buffer FlashInfer does not write in place"):
+            wide = self._logits(65, 49160)
+            view = wide[1:, :49155]
+            expected = softmax(view, batch_invariant=True)
+            sampling_flashinfer_bi.softmax_(view)
+            self.assertTrue(torch.equal(view, expected))
+
+    def test_flashinfer_bi_sampling_switch_off_keeps_todays_kernels(self):
+        """With the switch off (the default) the mode runs the kernels it ran
+        before, with their bits, and launches no FlashInfer row kernel."""
+        self._device()
+        from flashinfer.batch_invariant.sampling.kernel import _compile_bucket
+
+        self.assertFalse(envs.SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_SAMPLING.get())
+        self._deterministic_mode(switch=False)
+        calls = _compile_bucket.cache_info()
+        logits = self._logits(33, 49155)
+        triton_row = batch_invariant_ops.log_softmax(logits)
+        self.assertTrue(torch.equal(torch.log_softmax(logits, dim=-1), triton_row))
+        token_ids = logits.argmax(dim=-1)
+        row_values = triton_row.gather(1, token_ids[:, None])[:, 0]
+        prompt = self._prompt_logprobs(
+            logits, token_ids, top_logprobs_num=0, chunk_size=2048
+        )
+        self.assertTrue(torch.equal(prompt, row_values))
+        sampler = Sampler()
+        decode_ids, output = self._decode(sampler, logits, greedy=True)
+        self.assertTrue(torch.equal(decode_ids.long(), token_ids))
+        self.assertTrue(torch.equal(output.next_token_logprobs, row_values))
+        output = self._decode(sampler, logits, greedy=False)[1]
+        scaled = logits / torch.full((33, 1), 0.7)
+        self.assertTrue(
+            torch.equal(output.next_token_logits, torch.softmax(scaled, dim=-1))
+        )
+        sampler.warmup(vocab_size=49155, device=device_type)
+        self.assertEqual(_compile_bucket.cache_info(), calls)
+
+    def test_flashinfer_bi_sampling_raises_where_unavailable(self):
+        """The switch set where the kernels cannot run raises rather than keeping
+        the mode's own kernels; an input FlashInfer refuses raises its error."""
+        cpu = torch.device("cpu")
+        self.assertFalse(sampling_flashinfer_bi.use_flashinfer_bi_sampling(cpu))
+        with envs.SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_SAMPLING.override(True):
+            with self.assertRaises(RuntimeError):
+                sampling_flashinfer_bi.use_flashinfer_bi_sampling(cpu)
+            with self.assertRaises(RuntimeError):
+                sampling_flashinfer_bi.warmup(
+                    vocab_size=64, device=cpu, half_dtype_rows=False
+                )
+        self._device()
+        from flashinfer.batch_invariant import BatchInvariantUnsupportedError
+
+        self._deterministic_mode(switch=True)
+        with self.assertRaises(BatchInvariantUnsupportedError):
+            torch.log_softmax(torch.zeros(2, (1 << 21) + 1), dim=-1)
+
+    def test_flashinfer_bi_sampling_warmup_covers_runtime(self):
+        """After the sampler's warm-up no row count compiles a kernel at serving
+        time, for any of the entries the switch routes to FlashInfer."""
+        device = self._device()
+        from flashinfer.batch_invariant.sampling.kernel import _compile_bucket
+
+        self._deterministic_mode(switch=True)
+        vocab_size = 32003
+        Sampler().warmup(vocab_size=vocab_size, device=str(device))
+        sampling_flashinfer_bi.warmup(
+            vocab_size=vocab_size, device=device, half_dtype_rows=True
+        )
+        misses = _compile_bucket.cache_info().misses
+        sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+        for rows in (*range(1, sm_count + 3), 1024, 2049):
+            logits = torch.zeros(rows, vocab_size)
+            torch.log_softmax(logits, dim=-1)
+            torch.log_softmax(logits.bfloat16(), dim=-1)
+            sampling_flashinfer_bi.token_logprobs(
+                logits=logits, token_ids=torch.zeros(rows, dtype=torch.int64)
+            )
+            sampling_flashinfer_bi.softmax_(logits)
+        self.assertEqual(_compile_bucket.cache_info().misses, misses)
 
 
 if __name__ == "__main__":
