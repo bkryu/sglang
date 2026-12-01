@@ -23,6 +23,10 @@ from sglang.srt.layers.logits_processor import (
 from sglang.srt.layers.logprob_processor import (
     OutputLogprobProcessor,
 )
+from sglang.srt.layers.sampling_softmax import (
+    deterministic_softmax_,
+    warmup_deterministic_softmax,
+)
 from sglang.srt.runtime_context import get_exec, get_parallel, get_server_args
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
@@ -139,6 +143,13 @@ class Sampler(nn.Module):
         self.sampling_mask_max_tokens = get_exec().features.sampling_mask_max_tokens
 
         self.output_logprob_processor = OutputLogprobProcessor()
+
+    def warmup(self, *, vocab_size: int, device: str) -> None:
+        """Compile the sampling kernels that are built at first use."""
+        if self.enable_deterministic:
+            warmup_deterministic_softmax(
+                vocab_size=vocab_size, device=torch.device(device)
+            )
 
     def forward(
         self,
@@ -276,7 +287,7 @@ class Sampler(nn.Module):
                         logprobs_via_logsoftmax_kernel = (
                             torch.nn.functional.log_softmax(logits, dim=-1)
                         )
-                    logits[:] = torch.softmax(logits, dim=-1)
+                    deterministic_softmax_(logits)
                 else:
                     # Temperature fused; the probs overwrite the logits in place.
                     sampler_softmax(logits, sampling_info.temperatures, out=logits)

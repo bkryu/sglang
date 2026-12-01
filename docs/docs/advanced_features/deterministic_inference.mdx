@@ -141,6 +141,8 @@ python3 -m sglang.launch_server \
 
 SGLang supports deterministic inference even with non-greedy sampling by using sampling seeds. This is particularly useful for reinforcement learning scenarios like GRPO (Group Relative Policy Optimization) where you need multiple diverse but reproducible responses.
 
+On SM100 / SM103 / SM107 GPUs with FlashInfer 0.7.6 or later, the sampler computes the probabilities it draws from with FlashInfer's batch-invariant softmax (`flashinfer.sampling.softmax(..., batch_invariant=True)`) instead of `torch.softmax`, whose result for a row changes in the last bits with the row's position in the batch when the vocabulary size is not a multiple of 4. The softmax kernels for the model's vocabulary are compiled at startup. `SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS=0` restores `torch.softmax`, which other GPUs keep.
+
 #### Default Behavior
 
 By default, SGLang uses a sampling seed of `42` for reproducible sampling:

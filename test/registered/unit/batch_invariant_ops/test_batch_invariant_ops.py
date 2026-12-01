@@ -12,6 +12,8 @@ from sglang.test.test_utils import CustomTestCase
 # Note: MI300 (gfx942) has 64KB shared memory limit but kernel needs 66KB
 # MI35x (gfx950/CDNA4) may have different limits - testing on MI35x only
 register_cuda_ci(est_time=20, stage="nightly", runner_config="1-gpu-large")
+# FlashInfer's batch-invariant kernels run on SM100-family parts only.
+register_cuda_ci(est_time=90, stage="nightly", runner_config="4-gpu-b200")
 register_amd_ci(est_time=10, suite="nightly-test-1-gpu-amd-mi35x", nightly=True)
 
 device_type = getattr(torch.accelerator.current_accelerator(), "type", "cpu")
@@ -130,6 +132,126 @@ class TestBatchInvariantOps(CustomTestCase):
         finally:
             if original_mode is not None:
                 deep_gemm.use_deterministic_algorithms(original_mode)
+
+    def _flashinfer_bi_softmax_device(self):
+        from sglang.srt.layers.sampling_softmax import use_flashinfer_bi_softmax
+
+        device = torch.device(device_type, torch.accelerator.current_device_index())
+        if not use_flashinfer_bi_softmax(device):
+            self.skipTest("FlashInfer's batch-invariant softmax is unavailable")
+        return device
+
+    def _deterministic_sampler(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.layers.sampler import Sampler
+        from sglang.srt.runtime_context import get_context, get_parallel
+
+        self.enterContext(
+            get_context().override_server_args(enable_deterministic_inference=True)
+        )
+        self.enterContext(
+            get_parallel().override(tp_group=SimpleNamespace(device_group=None))
+        )
+        return Sampler()
+
+    def test_deterministic_sampler_probs_batch_invariance(self):
+        """Under --enable-deterministic-inference, the probabilities and the token
+        the sampler draws for a request must not depend on the other rows of its
+        batch, also when the vocabulary size is not a multiple of 4."""
+        from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+        from sglang.srt.sampling.sampling_batch_info import (
+            SamplingBatchInfo,
+            SamplingFacts,
+        )
+
+        self._flashinfer_bi_softmax_device()
+        sampler = self._deterministic_sampler()
+        batch_size, vocab_size = 65, 49155
+        generator = torch.Generator(device=device_type).manual_seed(0)
+        logits = 4 * torch.randn(batch_size, vocab_size, generator=generator)
+
+        def sample(rows):
+            num_rows = rows.stop - rows.start
+            output = LogitsProcessorOutput(next_token_logits=logits[rows].clone())
+            sampling_info = SamplingBatchInfo(
+                vocab_size=vocab_size,
+                device=device_type,
+                temperatures=torch.full((num_rows, 1), 0.7),
+                sampling_seed=torch.arange(rows.start, rows.stop),
+                facts=SamplingFacts(seeded=True),
+            )
+            token_ids = sampler.forward(
+                logits_output=output,
+                sampling_info=sampling_info,
+                return_logprob=False,
+                top_logprobs_nums=[0] * num_rows,
+                token_ids_logprobs=[None] * num_rows,
+                positions=torch.zeros(num_rows, dtype=torch.int64),
+            )
+            # The standard path leaves the probabilities in the logits tensor.
+            return output.next_token_logits, token_ids
+
+        probs, token_ids = sample(slice(0, batch_size))
+        for row in range(batch_size):
+            lone_probs, lone_token_ids = sample(slice(row, row + 1))
+            torch.testing.assert_close(lone_probs[0], probs[row], rtol=0, atol=0)
+            self.assertEqual(lone_token_ids.item(), token_ids[row].item())
+
+    def test_deterministic_softmax_routes(self):
+        """`deterministic_softmax_` gives the bits of FlashInfer's batch-invariant
+        softmax in place, also for the tensors FlashInfer does not write in place
+        (a column-sliced view, a row block that is not 16-byte aligned), and
+        torch.softmax's bits under the opt-out."""
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.sampling_softmax import deterministic_softmax_
+
+        self._flashinfer_bi_softmax_device()
+        from flashinfer.sampling import softmax
+
+        batch_size, vocab_size = 65, 49155
+        generator = torch.Generator(device=device_type).manual_seed(0)
+        logits = 4 * torch.randn(batch_size, vocab_size + 5, generator=generator)
+
+        with self.subTest(case="contiguous"):
+            probs = logits[:, :vocab_size].contiguous()
+            expected = softmax(probs, batch_invariant=True)
+            deterministic_softmax_(probs)
+            torch.testing.assert_close(probs, expected, rtol=0, atol=0)
+        with self.subTest(case="column-sliced view"):
+            wide = logits.clone()
+            deterministic_softmax_(wide[:, :vocab_size])
+            torch.testing.assert_close(wide[:, :vocab_size], expected, rtol=0, atol=0)
+            torch.testing.assert_close(
+                wide[:, vocab_size:], logits[:, vocab_size:], rtol=0, atol=0
+            )
+        with self.subTest(case="unaligned row block"):
+            probs = logits[:, :vocab_size].contiguous()[1:]
+            self.assertNotEqual(probs.data_ptr() % 16, 0)
+            deterministic_softmax_(probs)
+            torch.testing.assert_close(probs, expected[1:], rtol=0, atol=0)
+        with self.subTest(case="opt-out"):
+            probs = logits[:, :vocab_size].contiguous()
+            torch_probs = torch.softmax(probs, dim=-1)
+            with envs.SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS.override(False):
+                deterministic_softmax_(probs)
+            torch.testing.assert_close(probs, torch_probs, rtol=0, atol=0)
+
+    def test_deterministic_softmax_warmup_covers_runtime(self):
+        """After the sampler's warm-up, no batch size compiles a softmax kernel
+        at serving time."""
+        from sglang.srt.layers.sampling_softmax import deterministic_softmax_
+
+        device = self._flashinfer_bi_softmax_device()
+        from flashinfer.batch_invariant.sampling.kernel import _compile_bucket
+
+        vocab_size = 32003
+        self._deterministic_sampler().warmup(vocab_size=vocab_size, device=str(device))
+        misses = _compile_bucket.cache_info().misses
+        sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+        for batch_size in (*range(1, sm_count + 2), 1024):
+            deterministic_softmax_(torch.zeros(batch_size, vocab_size))
+        self.assertEqual(_compile_bucket.cache_info().misses, misses)
 
     def test_small_matrices(self):
         """Test batch invariance with small matrix sizes"""
